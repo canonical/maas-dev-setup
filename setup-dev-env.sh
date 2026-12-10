@@ -78,7 +78,8 @@ show_help() {
   echo "  -c  --ca-crt      add the given .crt (PEM format) file to the trusted CAs in the lxd container" 
   echo ""
   echo "Note:"
-  echo "  If you installed maas before you likely want to run: ./$0 -su -sd -sv --ok"
+  echo "  The script is safe to re-run: each step detects state that already"
+  echo "  exists and reuses or refreshes it instead of failing."
   echo "  To only add more machines to an existing setup, bump MAAS_MACHINE_COUNT and run:"
   echo "    $0 -su -sd -si -sn -sp -sc -ss -sl -sr --ok"
   echo ""
@@ -106,9 +107,10 @@ install_dependencies() {
   # install MAAS dependencies
   echo "##########################"
   echo "Installing dependencies..."
-  sudo snap install lxd
-  sudo snap install snapcraft --classic
-  sudo apt-get install git make
+  snap list lxd > /dev/null 2>&1 || sudo snap install lxd
+  snap list snapcraft > /dev/null 2>&1 || sudo snap install snapcraft --classic
+  sudo apt-get update
+  sudo apt-get install -y git make
   echo "..done"
   echo
 }
@@ -125,11 +127,19 @@ setup_code() {
   echo "################################"
   echo "Cloning code into ${maas_src}..."
   mkdir -p ${maas_src} && cd ${maas_src}
-  git clone --origin upstream https://github.com/canonical/maas.git . --recurse-submodules
+  if [ -d .git ]; then
+    echo "MAAS source already checked out in ${maas_src}, reusing it"
+  else
+    git clone --origin upstream https://github.com/canonical/maas.git . --recurse-submodules
+  fi
   echo "..done"
   if [ -n "${MAAS_GITHUB_ID:-}" ]; then
-    echo "Adding your origin remote git@github.com:${MAAS_GITHUB_ID}/maas.git"
-    git remote add origin git@github.com:${MAAS_GITHUB_ID}/maas.git
+    if git remote get-url origin > /dev/null 2>&1; then
+      echo "Origin remote already configured, reusing it"
+    else
+      echo "Adding your origin remote git@github.com:${MAAS_GITHUB_ID}/maas.git"
+      git remote add origin git@github.com:${MAAS_GITHUB_ID}/maas.git
+    fi
   fi
   echo "..done"
   echo
@@ -149,7 +159,11 @@ setup_networks() {
   echo "Setting up LXD networks"
   cd ${script_dir}
 
-  lxc network create maas-ctrl
+  if lxc network show maas-ctrl > /dev/null 2>&1; then
+    echo "LXD network maas-ctrl already exists, reusing it"
+  else
+    lxc network create maas-ctrl
+  fi
   cat << __EOF | lxc network edit maas-ctrl
 config:
   dns.domain: maas-ctrl
@@ -168,7 +182,11 @@ locations:
 - none
 __EOF
 
-  lxc network create maas-kvm
+  if lxc network show maas-kvm > /dev/null 2>&1; then
+    echo "LXD network maas-kvm already exists, reusing it"
+  else
+    lxc network create maas-kvm
+  fi
   cat << __EOF | lxc network edit maas-kvm
 config:
   ipv4.address: ${MAAS_MANAGEMENT_IP_RANGE}/24
@@ -185,7 +203,11 @@ locations:
 - none
 __EOF
 
-  lxc network create maas-ipv6
+  if lxc network show maas-ipv6 > /dev/null 2>&1; then
+    echo "LXD network maas-ipv6 already exists, reusing it"
+  else
+    lxc network create maas-ipv6
+  fi
   cat << __EOF | lxc network edit maas-ipv6
 config:
   ipv4.address: none
@@ -202,7 +224,11 @@ locations:
 - none
 __EOF
 
-  lxc network create maas-dual-stack
+  if lxc network show maas-dual-stack > /dev/null 2>&1; then
+    echo "LXD network maas-dual-stack already exists, reusing it"
+  else
+    lxc network create maas-dual-stack
+  fi
   cat << __EOF | lxc network edit maas-dual-stack
 config:
   ipv4.address: ${MAAS_DUAL_STACK_IPV4_RANGE}/24
@@ -234,7 +260,11 @@ setup_profile() {
   echo "#######################"
   echo "Setting up LXD profiles"
   cd ${script_dir}
-  lxc profile create ${MAAS_CONTAINER_NAME}
+  if lxc profile show ${MAAS_CONTAINER_NAME} > /dev/null 2>&1; then
+    echo "LXD profile ${MAAS_CONTAINER_NAME} already exists, reusing it"
+  else
+    lxc profile create ${MAAS_CONTAINER_NAME}
+  fi
   cat <<EOF | lxc profile edit ${MAAS_CONTAINER_NAME}
 config:
     raw.idmap: |
@@ -264,6 +294,14 @@ devices:
         type: nic
         name: eth1
         network: maas-kvm
+    eth2:
+        type: nic
+        name: eth2
+        network: maas-ipv6
+    eth3:
+        type: nic
+        name: eth3
+        network: maas-dual-stack
 EOF
   echo "..done"
   echo
@@ -272,7 +310,15 @@ EOF
 start_container() {
   echo "##################################################################"
   echo "Setting up MAAS development container named ${MAAS_CONTAINER_NAME}"
-  lxc launch ubuntu:${UBUNTU_VERSION} ${MAAS_CONTAINER_NAME} -p default -p ${MAAS_CONTAINER_NAME}
+  if lxc info ${MAAS_CONTAINER_NAME} > /dev/null 2>&1; then
+    echo "LXD instance ${MAAS_CONTAINER_NAME} already exists, reusing it"
+    if [ "$(lxc list ${MAAS_CONTAINER_NAME} -c s --format csv)" != "RUNNING" ]; then
+      echo "..instance is not running, starting it.."
+      lxc start ${MAAS_CONTAINER_NAME}
+    fi
+  else
+    lxc launch ubuntu:${UBUNTU_VERSION} ${MAAS_CONTAINER_NAME} -p default -p ${MAAS_CONTAINER_NAME}
+  fi
   echo "..waiting for container to be ready.."
   lxc exec ${MAAS_CONTAINER_NAME} -- cloud-init status --wait
   echo "..done"
@@ -282,6 +328,12 @@ start_container() {
 configure_container() {
   cd ${script_dir}
   container_ip=$(lxc list -c4 --format csv ${MAAS_CONTAINER_NAME} | grep "${control_network_prefix}"| cut -d' ' -f1)
+  # The region setup script is not idempotent - skip it when MAAS already answers
+  if container_ssh curl -sf -o /dev/null http://localhost:5240/MAAS/api/2.0/version/ > /dev/null 2>&1; then
+    echo "################################################################"
+    echo "MAAS region is already configured in ${MAAS_CONTAINER_NAME}, skipping region setup"
+    return 0
+  fi
   echo "################################################################"
   echo "SSHing into ${MAAS_CONTAINER_NAME} (${container_ip}) development and setting it up"
   # could pass vars in there with ssh ubuntu@${container_ip} 'bash -s' < setup-region-via-ssh.sh var1 var2 ...
