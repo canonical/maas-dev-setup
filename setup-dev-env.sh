@@ -108,7 +108,8 @@ install_dependencies() {
   echo "Installing dependencies..."
   sudo snap install lxd
   sudo snap install snapcraft --classic
-  sudo apt-get install git make
+  sudo apt-get update
+  sudo apt-get install -y git make
   echo "..done"
   echo
 }
