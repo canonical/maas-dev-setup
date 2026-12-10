@@ -264,6 +264,14 @@ devices:
         type: nic
         name: eth1
         network: maas-kvm
+    eth2:
+        type: nic
+        name: eth2
+        network: maas-ipv6
+    eth3:
+        type: nic
+        name: eth3
+        network: maas-dual-stack
 EOF
   echo "..done"
   echo
